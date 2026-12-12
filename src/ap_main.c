@@ -179,6 +179,112 @@ static void on_signal(int sig)
 
 /* ------------------------------------------------------------------ raop callbacks */
 
+/* ------------------------------------------------------------------ second video output (optional)
+ *
+ * The H.264 of a mirroring session can go to a second decoder link as well (a second display). The
+ * receiver knows nothing about that display; whoever starts the receiver sets it up in the environment:
+ *
+ *   AP_VIDEO2_PORT    TCP port (127.0.0.1) of the second decoder link; unset or 0 = no second output
+ *   AP_VIDEO2_START   command run at the first frame of a session; exit status 0 = the second output is
+ *                     wanted for this session (the command may start what is needed). It finds
+ *                     AP_VIDEO2_LISTENING=1/0 in its environment: somebody listens on the port or not.
+ *                     Unset = always wanted.
+ *   AP_VIDEO2_MARK    file kept fresh (rewritten every 2 s) for the whole session and removed at its end,
+ *   AP_VIDEO2_MARK2   so other programs can see that the second output carries this picture.
+ *
+ * The marks are refreshed from the 1 s main loop and not from the frame path: iOS sends no frames while
+ * the phone's picture does not change.
+ */
+static ap_video_link_t *g_video2;
+static int g_video2_port;
+static volatile int g_video2_on;      /* decided at the first frame of a mirroring session */
+static time_t g_video2_marked;
+
+static void video2_mark(const char *env)
+{
+    const char *p = getenv(env);
+    int fd;
+    if (!p || !*p) return;
+    fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) { if (write(fd, "1\n", 2) < 0) { /* best effort */ } close(fd); }
+}
+
+static void video2_unmark(void)
+{
+    const char *p = getenv("AP_VIDEO2_MARK");
+    if (p && *p) unlink(p);
+    p = getenv("AP_VIDEO2_MARK2");
+    if (p && *p) unlink(p);
+}
+
+static int video2_listening(void)
+{
+    struct sockaddr_in a;
+    int fd = socket(AF_INET, SOCK_STREAM, 0), ok;
+    if (fd < 0) return 0;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short) g_video2_port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ok = connect(fd, (struct sockaddr *) &a, sizeof a) == 0;
+    close(fd);
+    return ok;
+}
+
+static void video2_session_start(void)
+{
+    const char *cmd = getenv("AP_VIDEO2_START");
+    int fd;
+    g_video2_on = 0;
+    g_video2_marked = 0;
+    if (!g_video2) return;
+    if (cmd && *cmd) {
+        /* children must not inherit our sockets */
+        for (fd = 3; fd < 256; fd++) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0 && !(fl & FD_CLOEXEC)) (void) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+        }
+        setenv("AP_VIDEO2_LISTENING", video2_listening() ? "1" : "0", 1);
+        if (system(cmd) != 0) {
+            aplog("second output: not wanted for this session");
+            return;
+        }
+    }
+    video2_mark("AP_VIDEO2_MARK");
+    video2_mark("AP_VIDEO2_MARK2");
+    g_video2_marked = time(NULL);
+    g_video2_on = 1;
+    aplog("second output: the mirrored picture also goes to 127.0.0.1:%d", g_video2_port);
+}
+
+static void video2_keepalive(void)
+{
+    time_t now;
+    if (!g_video2_on) return;
+    now = time(NULL);
+    if (now - g_video2_marked >= 2 || now < g_video2_marked) {
+        g_video2_marked = now;
+        video2_mark("AP_VIDEO2_MARK");
+        video2_mark("AP_VIDEO2_MARK2");
+    }
+}
+
+static void video2_push(const uint8_t *au, int len)
+{
+    if (!g_video2_on) return;
+    ap_video_link_push(g_video2, au, len);
+}
+
+static void video2_session_end(void)
+{
+    if (g_video2) ap_video_link_end_session(g_video2);
+    if (g_video2_on) {
+        video2_unmark();
+        aplog("second output: released");
+    }
+    g_video2_on = 0;
+}
+
 static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data)
 {
     (void) cls;
@@ -189,8 +295,10 @@ static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *da
     if (!g_mirroring) {
         g_mirroring = 1;
         aplog("mirroring: first frame");
+        video2_session_start();
     }
     ap_video_link_push(g_video, data->data, data->data_len);
+    video2_push(data->data, data->data_len);
 }
 
 static const char *ct_name(int ct)
@@ -280,6 +388,7 @@ static void mirroring_stopped(const char *why)
     }
     g_mirroring = 0;
     ap_video_link_end_session(g_video);   /* closes the decoder link: the screen goes back to the head unit */
+    video2_session_end();
     audio_session_end(why);
 }
 
@@ -457,6 +566,10 @@ int main(int argc, char **argv)
         return 4;
     }
 
+    g_video2_port = env_int("AP_VIDEO2_PORT", 0);
+    if (g_video2_port > 0) g_video2 = ap_video_link_create(g_video2_port, aplog);   /* connects on demand */
+    video2_unmark();                                      /* marks left by a killed instance */
+
     g_audio_off = getenv("AP_AUDIO") && strcmp(getenv("AP_AUDIO"), "off") == 0;
     g_audio_delay_ms = env_int("AP_AUDIO_DELAY_MS", 0);
     g_audio = ap_audio_link_create(env_int("AP_AUDIO_PORT", AP_AU_DEFAULT_PORT), aplog);
@@ -547,6 +660,7 @@ int main(int argc, char **argv)
 
     while (!g_stop) {
         sleep(1);
+        video2_keepalive();
         /* the hotspot can be switched off/on; follow its address so discovery keeps working */
         uint32_t now = (fixed && *fixed) ? addr : iface_addr(ifname);
         if (now && now != addr) {
@@ -562,6 +676,8 @@ int main(int argc, char **argv)
     raop_stop_httpd(raop);
     raop_destroy(raop);
     dnssd_destroy(dnssd);
+    video2_session_end();
+    ap_video_link_destroy(g_video2);
     ap_video_link_destroy(g_video);
     ap_audio_link_destroy(g_audio);
     aplog("bye");
