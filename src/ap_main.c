@@ -464,6 +464,16 @@ static void cb_audio_get_format(void *cls, unsigned char *ct, unsigned short *sp
     aplog("audio: ct=%u (%s) spf=%u screen=%d media=%d", (unsigned) *ct, ct_name(*ct), (unsigned) *spf,
           (int) *screen, (int) *media);
     (void) fmt;
+    /* Audio without a mirrored screen (music sent to "the car" as an AirPlay speaker). The phone
+     * may open one by itself when mirroring stops while music plays. That format (ALAC) is not
+     * decoded here, so the user would hear nothing, and the phone moves its music away from the
+     * head unit's other connection. Refused: ct 0 tells the library to answer the SETUP with an
+     * error. /mnt/persist/ap_audio_only_ok keeps the old way. */
+    if (!*screen && access("/mnt/persist/ap_audio_only_ok", F_OK) != 0) {
+        aplog("audio: stream without a mirrored screen refused");
+        *ct = 0;
+        return;
+    }
     if (g_audio_off) return;
     pthread_mutex_lock(&g_alock);
     if (g_adec && g_adec_ct != *ct) audio_close_locked("new stream format");

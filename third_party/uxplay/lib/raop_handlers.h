@@ -1066,6 +1066,17 @@ raop_handler_setup(raop_conn_t *conn,
                     raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
                 }
 
+                if (ct == 0) {
+                    /* mhi2-airplay: the application refused this audio stream (it sets ct to 0) */
+                    logger_log(raop->logger, LOGGER_INFO, "audio stream refused by the application");
+                    plist_free(res_streams_node);
+                    plist_free(res_root_node);
+                    plist_free(req_root_node);
+                    http_response_init(response, "RTSP/1.0", 453, "Not Enough Bandwidth");
+                    http_response_set_disconnect(response, 1);
+                    return;
+                }
+
                 if (conn->raop_rtp) {
                     raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
                     logger_log(raop->logger, LOGGER_DEBUG, "RAOP initialized success");
